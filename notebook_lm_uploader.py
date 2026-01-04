@@ -1,28 +1,36 @@
-from playwright.sync_api import sync_playwright
 import time
 import re
 import argparse
+from urllib.parse import urlparse
 
 def extract_urls_from_file(file_path):
     """ファイルからURLを抽出する関数"""
-    urls = []
-    url_pattern = re.compile(r'https?://[^\s]+')
+    urls: list[str] = []
+    # 末尾の句読点/括弧などを巻き込みやすいので、抽出後にトリミングする
+    url_pattern = re.compile(r'https?://[^\s<>"\')\]]+')
     
     with open(file_path, 'r', encoding='utf-8') as file:
         for line in file:
-            # 行の番号とURLを分離
-            parts = line.strip().split('. ', 1)
-            if len(parts) == 2:
-                # URLを抽出
-                match = url_pattern.search(parts[1])
-                if match:
-                    urls.append(match.group(0))
+            # "1. https://..." 形式以外にも対応（ログやコピー貼り付け等）
+            match = url_pattern.search(line)
+            if not match:
+                continue
+            url = match.group(0).strip()
+            # 末尾に付くことがある記号を除去
+            url = url.rstrip(".,);:]\"'")
+            # スキーム検証（file:// 等を弾く）
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                continue
+            urls.append(url)
     
     return urls
 
 def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
     """Playwrightを使用してNotebookLMにURLを追加する関数"""
     print("Playwrightを起動しています...")
+    # URL抽出だけ使うケースでも動くように、Playwright依存は遅延importする
+    from playwright.sync_api import sync_playwright
     
     # 学習結果を格納する辞書（セッション内でのみ有効）
     learned_selectors = {
@@ -56,7 +64,8 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
         try:
             # NotebookLMにアクセス
             print(f"NotebookLM ({notebook_url}) にアクセスしています...")
-            page.goto(notebook_url)
+            page.set_default_timeout(60_000)
+            page.goto(notebook_url, wait_until="domcontentloaded", timeout=60_000)
             print("アクセス完了")
             
             # ログイン画面が表示される場合はログインを待つ
@@ -124,16 +133,8 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
             ]
             
             # URL追加完了の検出用セレクタ
-            url_added_selectors = [
-                # ダイアログが閉じたことを検出
-                ".mat-dialog-container:not([style*='visibility: visible'])",
-                # リスト要素の変化を検出
-                "div.source-list", 
-                ".source-item", 
-                ".mat-list-item", 
-                ".url-item", 
-                "ul li"
-            ]
+            # 以前の実装は「常に存在する要素」にマッチしてしまい、追加完了を誤検出しやすかった。
+            # 追加完了は「URL入力ダイアログのクローズ（入力要素のdetach）」で判定する。
             
             # 次のURL追加処理の準備ができているか確認するセレクタ
             next_url_ready_selectors = [
@@ -322,6 +323,7 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
                 # URLフィールドに入力
                 print("URL入力フィールドを探しています...")
                 
+                url_input_selector_used = None
                 # 前回成功したセレクタがあれば最初に試す
                 url_input_found = False
                 if learned_selectors["url_input"]:
@@ -336,6 +338,7 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
                             # 新しいURLを入力
                             page.fill(selector, url)
                             url_input_found = True
+                            url_input_selector_used = selector
                     except Exception:
                         pass
                 
@@ -357,6 +360,7 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
                                 page.fill(selector, url)
                                 learned_selectors["url_input"] = selector  # 成功したセレクタを記憶
                                 url_input_found = True
+                                url_input_selector_used = selector
                                 break
                         except Exception:
                             continue
@@ -431,29 +435,30 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
                 
                 print("挿入ボタンをクリックしました")
                 
-                # 追加完了の確認 - 非同期・効率的なアプローチ
-                start_time = time.time()
-                added_detected = False
+                # 追加完了の確認:
+                # 「入力ダイアログが閉じる」= URL入力要素がdetachされる、で判定する。
+                # これにより、常時存在する要素への誤マッチで“即完了扱い”になるレースを避ける。
+                if url_input_selector_used:
+                    try:
+                        page.wait_for_selector(url_input_selector_used, state="detached", timeout=15_000)
+                    except Exception:
+                        # フォールバック: ダイアログ自体が閉じるのを待機
+                        try:
+                            page.wait_for_selector("mat-dialog-container", state="hidden", timeout=15_000)
+                        except Exception:
+                            # UI差分がある場合に備え、短い待機のみ行う
+                            time.sleep(wait_times["next_url"])
+                else:
+                    # セレクタ不明（キーボード入力など）の場合は最小限待機
+                    time.sleep(wait_times["next_url"])
                 
-                # URLが追加されたことを示す指標を監視
-                while (time.time() - start_time) < parallel_mode["max_check_time"]:
-                    # 短い間隔で各セレクタを迅速にチェック
-                    for selector in url_added_selectors:
-                        if is_element_present(selector):
-                            added_detected = True
-                            break
-                    
-                    if added_detected:
-                        # 成功の兆候が見つかれば待機を中断
+                # 次の操作ができる状態（Addボタンなど）になるまで少し待つ
+                for selector in next_url_ready_selectors:
+                    try:
+                        page.wait_for_selector(selector, timeout=5_000, state="attached")
                         break
-                    
-                    # 短い間隔で再チェック
-                    time.sleep(0.1)
-                
-                # 最低限の待機時間を確保
-                remaining_time = wait_times["next_url"] - (time.time() - start_time)
-                if remaining_time > 0:
-                    time.sleep(remaining_time)
+                    except Exception:
+                        continue
                 
                 print(f"URL {url} を追加しました")
             
@@ -471,7 +476,10 @@ def add_urls_to_notebooklm(notebook_url, urls_to_add, max_urls=5):
             input("エラーが発生しました。ブラウザを確認し、終了するには Enter キーを押してください...")
         finally:
             # ブラウザを閉じる
-            browser.close()
+            try:
+                context.close()
+            finally:
+                browser.close()
 
 def main():
     # コマンドライン引数の解析
@@ -495,6 +503,11 @@ def main():
     start_index = args.start - 1  # 0ベースに変換
     end_index = args.end
     max_urls = args.max
+
+    # notebook_url のスキーム検証（file:// 等を弾く）
+    parsed = urlparse(notebook_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"不正なURLスキームです（http/httpsのみ許可）: {notebook_url}")
     
     # ファイルからURLを抽出
     urls = extract_urls_from_file(file_path)
